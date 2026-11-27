@@ -202,10 +202,14 @@ class FlashscoreScraper:
 
     def _verificar_sesion_favoritos(self, page: Page) -> None:
         """Comprueba si hay sesión iniciada en Flashscore; si no, pausa para login manual."""
-        page.goto(FAVORITES_URL, wait_until="domcontentloaded", timeout=self.timeout_ms)
+        fav_timeout = max(self.timeout_ms, 45000)
+        page.goto(FAVORITES_URL, wait_until="domcontentloaded", timeout=max(fav_timeout, 60000))
         self._cerrar_cookies(page)
         try:
-            page.wait_for_selector("#user-menu, .event.myfs, [data-testid='wcl-emptyState']", timeout=self.timeout_ms)
+            page.wait_for_selector(
+                "#user-menu, .event.myfs, [data-testid='wcl-emptyState']",
+                timeout=fav_timeout,
+            )
         except PlaywrightTimeoutError:
             pass
 
@@ -216,9 +220,12 @@ class FlashscoreScraper:
             print("Cuando termines y veas tus favoritos cargados, presiona Enter aquí...")
             print("=" * 70)
             input()
-            page.goto(FAVORITES_URL, wait_until="domcontentloaded", timeout=self.timeout_ms)
+            page.goto(FAVORITES_URL, wait_until="domcontentloaded", timeout=max(fav_timeout, 60000))
             self._cerrar_cookies(page)
-            page.wait_for_selector(".event.myfs, #live-table", timeout=self.timeout_ms)
+            page.wait_for_selector(
+                ".event.myfs, [data-testid='wcl-emptyState'], #live-table",
+                timeout=fav_timeout,
+            )
             if self._necesita_login(page):
                 logger.warning(
                     "El botón de usuario aún muestra estado sin sesión; se intentará continuar con el contenido visible."
@@ -238,13 +245,154 @@ class FlashscoreScraper:
             pass
         return False
 
+    def configurar_ajustes_favoritos(self, page: Page) -> dict[str, bool]:
+        """Valida y ajusta el menú AJUSTES en /favoritos/ antes de leer los partidos."""
+        fav_timeout = max(self.timeout_ms, 45000)
+        objetivo_ajustes: dict[str, bool] = {
+            "Ordenar por deporte": True,
+            "Oculta Mis Equipos": True,
+            "Clasificar en grupos": False,
+        }
+
+        try:
+            page.wait_for_selector(
+                "#myFsSettings .filters__settingsButton",
+                state="visible",
+                timeout=fav_timeout,
+            )
+            # Esperar a que termine la hidratación inicial de eventos/skeleton si está presente.
+            page.wait_for_selector(
+                ".event.myfs, [data-testid='wcl-emptyState']",
+                state="visible",
+                timeout=fav_timeout,
+            )
+        except PlaywrightTimeoutError as exc:
+            self._capturar_error(page, "favoritos_sin_ajustes")
+            raise RuntimeError("No apareció el botón AJUSTES en /favoritos/.") from exc
+
+        # Abrir el desplegable de AJUSTES (JS click evita intercepciones de anuncios/overlays).
+        abierto = page.evaluate(
+            """() => {
+                const container = document.querySelector("#myFsSettings");
+                if (!container) return false;
+                if (container.classList.contains("filters__settings--open")) return true;
+                const btn = container.querySelector(".filters__settingsButton");
+                if (!btn) return false;
+                btn.click();
+                return true;
+            }"""
+        )
+        if not abierto:
+            self._capturar_error(page, "ajustes_no_abierto")
+            raise RuntimeError("No se pudo abrir el menú AJUSTES en /favoritos/.")
+
+        page.wait_for_selector(
+            "#myFsSettings .filters__settingsWindow",
+            state="visible",
+            timeout=self.timeout_ms,
+        )
+
+        def _leer_estados() -> dict[str, bool]:
+            return page.evaluate(
+                """(etiquetas) => {
+                    const estados = {};
+                    const opciones = Array.from(
+                        document.querySelectorAll("#myFsSettings .filters__settingsOption")
+                    );
+                    for (const etiqueta of etiquetas) {
+                        const opt = opciones.find(o => (o.innerText || "").includes(etiqueta));
+                        if (!opt) continue;
+                        const toggle = opt.querySelector(".filters__settingsToggle");
+                        const input = opt.querySelector("input[type='checkbox']");
+                        if (toggle) {
+                            estados[etiqueta] =
+                                toggle.classList.contains("filters__settingsToggle--on") ||
+                                toggle.getAttribute("aria-checked") === "true";
+                        } else if (input) {
+                            estados[etiqueta] = Boolean(input.checked);
+                        }
+                    }
+                    return estados;
+                }""",
+                list(objetivo_ajustes.keys()),
+            )
+
+        estados_actuales = _leer_estados()
+        hubo_cambios = False
+
+        for etiqueta, deseado in objetivo_ajustes.items():
+            actual = estados_actuales.get(etiqueta)
+            if actual is None:
+                logger.warning("No se encontró la opción '%s' dentro de AJUSTES.", etiqueta)
+                continue
+            if actual != deseado:
+                logger.info(
+                    "Cambiando ajuste '%s': %s -> %s",
+                    etiqueta,
+                    "ON" if actual else "OFF",
+                    "ON" if deseado else "OFF",
+                )
+                page.evaluate(
+                    """(lbl) => {
+                        const opt = Array.from(
+                            document.querySelectorAll("#myFsSettings .filters__settingsOption")
+                        ).find(o => (o.innerText || "").includes(lbl));
+                        if (!opt) return;
+                        const target = opt.querySelector(".filters__settingsToggle") || opt;
+                        target.click();
+                    }""",
+                    etiqueta,
+                )
+                page.wait_for_timeout(600)
+                hubo_cambios = True
+            else:
+                logger.info(
+                    "Ajuste '%s' ya coincide (%s).",
+                    etiqueta,
+                    "ON" if deseado else "OFF",
+                )
+
+        estados_finales = _leer_estados()
+
+        # Cerrar el menú desplegable haciendo clic en "Cerrar".
+        page.evaluate(
+            """() => {
+                const closeBtn = document.querySelector("#myFsSettings .filters__settingsClose");
+                if (closeBtn) closeBtn.click();
+            }"""
+        )
+        try:
+            page.wait_for_selector(
+                "#myFsSettings.filters__settings--closed",
+                state="attached",
+                timeout=self.timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            pass
+
+        if hubo_cambios:
+            page.wait_for_timeout(1200)
+            try:
+                page.wait_for_selector(".sk--myfs", state="hidden", timeout=fav_timeout)
+            except PlaywrightTimeoutError:
+                pass
+            page.wait_for_selector(
+                ".event.myfs, [data-testid='wcl-emptyState']",
+                state="visible",
+                timeout=fav_timeout,
+            )
+            page.wait_for_timeout(800)
+
+        return estados_finales
+
     def _extraer_partidos_manana(self, page: Page) -> list[PartidoObjetivo]:
-        """Recorre en orden DOM /favoritos/ desde el encabezado 'Mañana' hasta el siguiente día."""
+        """Recorre en orden DOM /favoritos/ los partidos de FÚTBOL dentro del bloque 'Mañana'."""
+        fav_timeout = max(self.timeout_ms, 45000)
         try:
             page.wait_for_selector(
                 ".event.myfs, [data-testid='wcl-emptyState']",
                 state="visible",
-                timeout=self.timeout_ms,
+                timeout=fav_timeout,
             )
             page.wait_for_timeout(800)
         except PlaywrightTimeoutError as exc:
@@ -260,8 +408,12 @@ class FlashscoreScraper:
                 const root = document.querySelector(".event.myfs");
                 if (!root) return [];
 
-                const nodos = root.querySelectorAll(".myFs__dateInfo, .headerLeague__wrapper, .event__match");
+                const nodos = root.querySelectorAll(
+                    ".myFs__dateInfo, .sportHeader, .headerLeague__wrapper, .event__match"
+                );
                 let enManana = false;
+                let enFutbol = false;
+                let tieneSeparadorDeporte = false;
                 let competicionActual = "";
                 const resultados = [];
 
@@ -270,6 +422,9 @@ class FlashscoreScraper:
                         const txt = (el.innerText || "").trim().toLowerCase();
                         if (txt.startsWith("mañana")) {
                             enManana = true;
+                            enFutbol = false;
+                            tieneSeparadorDeporte = false;
+                            competicionActual = "";
                             continue;
                         }
                         if (enManana) {
@@ -280,6 +435,31 @@ class FlashscoreScraper:
 
                     if (!enManana) continue;
 
+                    if (el.classList.contains("sportHeader")) {
+                        tieneSeparadorDeporte = true;
+                        const sportTxt = (
+                            el.querySelector(".sportHeader__name")?.innerText ||
+                            el.innerText ||
+                            ""
+                        ).trim().toUpperCase();
+                        const esFutbol =
+                            sportTxt === "FÚTBOL" ||
+                            sportTxt === "FUTBOL" ||
+                            el.classList.contains("soccer");
+
+                        if (esFutbol) {
+                            enFutbol = true;
+                            competicionActual = "";
+                        } else if (enFutbol) {
+                            break;
+                        } else {
+                            enFutbol = false;
+                        }
+                        continue;
+                    }
+
+                    if (tieneSeparadorDeporte && !enFutbol) continue;
+
                     if (el.classList.contains("headerLeague__wrapper")) {
                         const cat = el.querySelector(".headerLeague__category-text")?.innerText?.trim() || "";
                         const title = el.querySelector(".headerLeague__title-text, .headerLeague__title")?.innerText?.trim() || "";
@@ -288,6 +468,11 @@ class FlashscoreScraper:
                     }
 
                     if (el.classList.contains("event__match")) {
+                        const sportContainer = el.closest(".sportName");
+                        if (sportContainer && !sportContainer.classList.contains("soccer")) {
+                            continue;
+                        }
+
                         const linkEl = el.querySelector('a.eventRowLink, a[href*="/partido/"]');
                         const href = linkEl ? linkEl.getAttribute("href") : "";
                         if (!href) continue;
@@ -584,6 +769,7 @@ class FlashscoreScraper:
             try:
                 logger.info("Abriendo favoritos de Flashscore: %s", FAVORITES_URL)
                 self._verificar_sesion_favoritos(page)
+                self.configurar_ajustes_favoritos(page)
 
                 partidos = self._extraer_partidos_manana(page)
                 resultado.partidos_manana = partidos
