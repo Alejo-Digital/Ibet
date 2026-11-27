@@ -1,0 +1,5 @@
+.venv/
+firefox_profile/
+data/*.db
+logs/
+__pycache__/
