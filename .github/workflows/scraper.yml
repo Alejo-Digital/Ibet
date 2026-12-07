@@ -32,7 +32,7 @@ jobs:
       - name: Decode FLASHSCORE_STATE into state.json
         env:
           FLASHSCORE_STATE: ${{ secrets.FLASHSCORE_STATE }}
-        run: echo "$FLASHSCORE_STATE" | base64 -d > state.json
+        run: echo "$FLASHSCORE_STATE" | base64 -d | gunzip > state.json
 
       - name: Run Flashscore scraper
         run: python main.py
