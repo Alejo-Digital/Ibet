@@ -1,0 +1,50 @@
+name: Flashscore Scraper
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 2 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Firefox
+        run: playwright install --with-deps firefox
+
+      - name: Decode FLASHSCORE_STATE into state.json
+        env:
+          FLASHSCORE_STATE: ${{ secrets.FLASHSCORE_STATE }}
+        run: echo "$FLASHSCORE_STATE" | base64 -d > state.json
+
+      - name: Run Flashscore scraper
+        run: python main.py
+
+      - name: Clean up state.json
+        if: always()
+        run: rm -f state.json
+
+      - name: Commit and push updated SQLite database
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "*.db"
+          git diff --staged --quiet || git commit -m "chore(data): actualizar base de datos Flashscore [skip ci]"
+          git push

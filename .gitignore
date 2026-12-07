@@ -1,5 +1,5 @@
 .venv/
 firefox_profile/
-data/*.db
+state.json
 logs/
 __pycache__/
