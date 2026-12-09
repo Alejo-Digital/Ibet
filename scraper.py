@@ -553,6 +553,16 @@ class FlashscoreScraper:
         """Entra a la ficha del partido objetivo para obtener las URLs de local y visitante."""
         try:
             self._navegar(page, partido.url_partido, wait_selector=".duelParticipant__home")
+            page.wait_for_selector(
+                ".duelParticipant__home a[href*='/equipo/']",
+                state="attached",
+                timeout=self.timeout_ms,
+            )
+            page.wait_for_selector(
+                ".duelParticipant__away a[href*='/equipo/']",
+                state="attached",
+                timeout=self.timeout_ms,
+            )
         except PlaywrightError as exc:
             self._capturar_error(page, f"partido_objetivo_{partido.equipo_local}")
             logger.error("Error abriendo partido objetivo %s: %s", partido.url_partido, exc)
