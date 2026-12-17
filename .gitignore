@@ -3,3 +3,4 @@ firefox_profile/
 state.json
 logs/
 __pycache__/
+.env

@@ -4,11 +4,52 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 DEFAULT_DB_PATH = Path("data") / "flashscore_stats.db"
+
+
+@dataclass
+class PartidoObjetivo:
+    """Representa un partido objetivo programado para mañana."""
+
+    competicion: str
+    hora_partido: str
+    equipo_local: str
+    equipo_visitante: str
+    url_partido: str
+    url_equipo_local: str = ""
+    url_equipo_visitante: str = ""
+    id_equipo_local: str = ""
+    id_equipo_visitante: str = ""
+
+
+@dataclass
+class EstadisticaHistorica:
+    """Representa una fila de estadística de un partido histórico."""
+
+    equipo_analizado: str
+    equipo_rival: str
+    condicion: str
+    fecha_jugado: str
+    goles_favor: int | None
+    goles_contra: int | None
+    nombre_estadistica: str
+    valor_equipo: str
+    valor_rival: str
+    url_partido_historico: str
+
+
+@dataclass
+class ResultadoExtraccion:
+    """Agrupa todos los partidos, equipos y métricas obtenidas en la sesión."""
+
+    partidos_manana: list[PartidoObjetivo] = field(default_factory=list)
+    equipos_procesados: int = 0
+    metricas_por_partido: dict[str, list[EstadisticaHistorica]] = field(default_factory=dict)
 
 
 def utc_now_iso() -> str:

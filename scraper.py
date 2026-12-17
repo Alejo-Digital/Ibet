@@ -23,6 +23,8 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
+from database import EstadisticaHistorica, PartidoObjetivo, ResultadoExtraccion
+
 BASE_URL = "https://www.flashscore.co"
 FAVORITES_URL = f"{BASE_URL}/favoritos/"
 DEFAULT_PROFILE_DIR = Path("firefox_profile")
@@ -33,46 +35,6 @@ BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
 LOGIN_CTA_TEXTS = {"CONECTAR", "INICIAR SESIÓN", "INICIAR SESION", "LOG IN", "LOGIN", "SIGN IN"}
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class PartidoObjetivo:
-    """Representa un partido programado para mañana en Favoritos."""
-
-    competicion: str
-    hora_partido: str
-    equipo_local: str
-    equipo_visitante: str
-    url_partido: str
-    url_equipo_local: str = ""
-    url_equipo_visitante: str = ""
-    id_equipo_local: str = ""
-    id_equipo_visitante: str = ""
-
-
-@dataclass
-class EstadisticaHistorica:
-    """Representa una fila de estadística de un partido histórico."""
-
-    equipo_analizado: str
-    equipo_rival: str
-    condicion: str
-    fecha_jugado: str
-    goles_favor: int | None
-    goles_contra: int | None
-    nombre_estadistica: str
-    valor_equipo: str
-    valor_rival: str
-    url_partido_historico: str
-
-
-@dataclass
-class ResultadoExtraccion:
-    """Agrupa todos los partidos, equipos y métricas obtenidas en la sesión."""
-
-    partidos_manana: list[PartidoObjetivo] = field(default_factory=list)
-    equipos_procesados: int = 0
-    metricas_por_partido: dict[str, list[EstadisticaHistorica]] = field(default_factory=dict)
 
 
 def normalizar_url(href: str) -> str:
@@ -152,6 +114,7 @@ class FlashscoreScraper:
         self.logs_dir = Path(logs_dir)
         self.state_file = Path(state_file)
         self.is_github_actions = os.getenv("GITHUB_ACTIONS") == "true"
+        self._headless_explicit = headless
         self.headless = True if self.is_github_actions else (False if headless is None else headless)
         self.min_delay = min_delay
         self.max_delay = max_delay
@@ -225,8 +188,13 @@ class FlashscoreScraper:
         self._cerrar_cookies(page)
         return response.status if response else None
 
-    def _verificar_sesion_favoritos(self, page: Page) -> None:
-        """Comprueba si hay sesión iniciada en Flashscore; si no, pausa para login manual."""
+    def _verificar_sesion_favoritos(
+        self,
+        page: Page,
+        *,
+        allow_interactive_login: bool = True,
+    ) -> None:
+        """Comprueba si hay sesión iniciada en Flashscore; pausa o falla si expiró."""
         fav_timeout = max(self.timeout_ms, 60000)
         page.goto(FAVORITES_URL, wait_until="commit", timeout=fav_timeout)
         try:
@@ -239,11 +207,11 @@ class FlashscoreScraper:
         self._cerrar_cookies(page)
 
         if self._necesita_login(page):
-            if self.is_github_actions:
-                self._capturar_error(page, "github_actions_sin_sesion")
+            if self.is_github_actions or not allow_interactive_login:
+                self._capturar_error(page, "favoritos_sin_sesion")
                 raise RuntimeError(
-                    "No se detectó sesión iniciada en GitHub Actions. "
-                    "Regenera state.json con guardar_sesion.py y actualiza el secreto FLASHSCORE_STATE."
+                    "La sesión de Flashscore no está iniciada o expiró. "
+                    "Regenera state.json con guardar_sesion.py (o inicia sesión en firefox_profile)."
                 )
             print("\n" + "=" * 70)
             print("No se detectó una sesión iniciada en Flashscore.")
@@ -799,6 +767,105 @@ class FlashscoreScraper:
             return False
         return None
 
+    def _abrir_contexto_firefox(
+        self,
+        playwright: Any,
+        *,
+        headless: bool,
+    ) -> tuple[Browser | None, BrowserContext, Page]:
+        """Crea el navegador/contexto Firefox (state.json o perfil persistente) con bloqueo."""
+        browser: Browser | None = None
+        if self.state_file.exists():
+            logger.info(
+                "Iniciando Firefox con storage_state=%s (headless=%s)",
+                self.state_file,
+                headless,
+            )
+            browser = playwright.firefox.launch(headless=headless)
+            context = browser.new_context(
+                storage_state=str(self.state_file),
+                locale="es-CO",
+                timezone_id="America/Bogota",
+                viewport={"width": 1920, "height": 1080},
+            )
+            page = context.new_page()
+        elif self.is_github_actions:
+            logger.warning(
+                "No se encontró %s en GitHub Actions; iniciando contexto limpio.",
+                self.state_file,
+            )
+            browser = playwright.firefox.launch(headless=headless)
+            context = browser.new_context(
+                locale="es-CO",
+                timezone_id="America/Bogota",
+                viewport={"width": 1920, "height": 1080},
+            )
+            page = context.new_page()
+        else:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(
+                "Iniciando Firefox con perfil persistente=%s (headless=%s)",
+                self.profile_dir,
+                headless,
+            )
+            context = playwright.firefox.launch_persistent_context(
+                user_data_dir=str(self.profile_dir),
+                headless=headless,
+                locale="es-CO",
+                timezone_id="America/Bogota",
+                viewport={"width": 1920, "height": 1080},
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+
+        self._configurar_bloqueo_recursos(page)
+        return browser, context, page
+
+    def obtener_partidos_manana_favoritos(self, headless: bool | None = None) -> list[PartidoObjetivo]:
+        """Extrae únicamente los partidos de mañana en 'Mis partidos' desde /favoritos/."""
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        if self.is_github_actions:
+            use_headless = True
+        elif headless is not None:
+            use_headless = headless
+        elif self._headless_explicit is not None:
+            use_headless = self._headless_explicit
+        else:
+            use_headless = True
+
+        with sync_playwright() as p:
+            browser, context, page = self._abrir_contexto_firefox(p, headless=use_headless)
+            try:
+                logger.info("Modo híbrido: abriendo favoritos de Flashscore: %s", FAVORITES_URL)
+                self._verificar_sesion_favoritos(page, allow_interactive_login=False)
+
+                # Esperar brevemente a que Flashscore sincronice los eventos de la cuenta.
+                try:
+                    page.wait_for_selector(".sk--myfs", state="hidden", timeout=max(self.timeout_ms, 45000))
+                except PlaywrightTimeoutError:
+                    pass
+                page.wait_for_timeout(1200)
+
+                estados = self.configurar_ajustes_favoritos(page)
+                if estados:
+                    esperado = {
+                        "Ordenar por deporte": True,
+                        "Oculta Mis Equipos": True,
+                        "Clasificar en grupos": False,
+                    }
+                    if any(estados.get(k) != v for k, v in esperado.items()):
+                        self._capturar_error(page, "ajustes_no_aplicados")
+                        raise RuntimeError(
+                            f"No se pudo verificar la configuración exacta de AJUSTES: {estados}"
+                        )
+
+                partidos = self._extraer_partidos_manana(page)
+                logger.info("Partidos de mañana detectados en 'Mis partidos': %d", len(partidos))
+                return partidos
+            finally:
+                context.close()
+                if browser is not None:
+                    browser.close()
+
     def ejecutar(self) -> ResultadoExtraccion:
         """Ejecuta el flujo completo de extracción usando state.json o perfil persistente."""
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -807,51 +874,7 @@ class FlashscoreScraper:
         cache_equipos: dict[str, list[EstadisticaHistorica]] = {}
 
         with sync_playwright() as p:
-            browser: Browser | None = None
-            context: BrowserContext
-            if self.state_file.exists():
-                logger.info(
-                    "Iniciando Firefox con storage_state=%s (headless=%s)",
-                    self.state_file,
-                    self.headless,
-                )
-                browser = p.firefox.launch(headless=self.headless)
-                context = browser.new_context(
-                    storage_state=str(self.state_file),
-                    locale="es-CO",
-                    timezone_id="America/Bogota",
-                    viewport={"width": 1920, "height": 1080},
-                )
-                page = context.new_page()
-            elif self.is_github_actions:
-                logger.warning(
-                    "No se encontró %s en GitHub Actions; iniciando contexto limpio.",
-                    self.state_file,
-                )
-                browser = p.firefox.launch(headless=self.headless)
-                context = browser.new_context(
-                    locale="es-CO",
-                    timezone_id="America/Bogota",
-                    viewport={"width": 1920, "height": 1080},
-                )
-                page = context.new_page()
-            else:
-                self.profile_dir.mkdir(parents=True, exist_ok=True)
-                logger.info(
-                    "Iniciando Firefox con perfil persistente=%s (headless=%s)",
-                    self.profile_dir,
-                    self.headless,
-                )
-                context = p.firefox.launch_persistent_context(
-                    user_data_dir=str(self.profile_dir),
-                    headless=self.headless,
-                    locale="es-CO",
-                    timezone_id="America/Bogota",
-                    viewport={"width": 1920, "height": 1080},
-                )
-                page = context.pages[0] if context.pages else context.new_page()
-
-            self._configurar_bloqueo_recursos(page)
+            browser, context, page = self._abrir_contexto_firefox(p, headless=self.headless)
             try:
                 logger.info("Abriendo favoritos de Flashscore: %s", FAVORITES_URL)
                 self._verificar_sesion_favoritos(page)
